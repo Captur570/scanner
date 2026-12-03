@@ -1,5 +1,5 @@
 // Cache : le moteur d'image (10 Mo) est gardé ; la page et le code sont toujours rechargés s'il y a du réseau.
-const CACHE = 'scanner-v1';
+const CACHE = 'scanner-v2';
 const LIBS = ['opencv.js', 'jspdf.umd.min.js'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(LIBS))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

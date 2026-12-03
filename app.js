@@ -34,6 +34,7 @@ function loadCV() {
 }
 loadCV().then(r => {
   cv = r.cv;
+  PageDetector.init(cv);
   $('#start').disabled = false;
   $('#loadmsg').textContent = '';
 }).catch(e => { $('#loadmsg').textContent = ''; $('#err').textContent = e.message; });
@@ -81,52 +82,7 @@ function orderQuad(p) {
   const pick = (arr, f) => p[arr.indexOf(f(...arr))];
   return [pick(s, Math.min), pick(d, Math.min), pick(s, Math.max), pick(d, Math.max)];
 }
-function findPage(rgba) {
-  // seuil de clarté fixe (comme le script testé) ; seuil automatique (Otsu) seulement en secours, si pièce sombre
-  return findPageAt(rgba, 140) || findPageAt(rgba, -1);
-}
-function findPageAt(rgba, vmin) {
-  const W = rgba.cols, H = rgba.rows, sc = Math.min(W, H) / 480;
-  const rgb = new cv.Mat(), hsv = new cv.Mat(), ch = new cv.MatVector(), sm = new cv.Mat(), vm = new cv.Mat(), mask = new cv.Mat();
-  const k1 = cv.Mat.ones(Math.round(15 * sc) | 1, Math.round(15 * sc) | 1, cv.CV_8U), k2 = cv.Mat.ones(5, 5, cv.CV_8U);
-  const cs = new cv.MatVector(), hier = new cv.Mat();
-  let quad = null;
-  try {
-    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB);
-    cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
-    cv.split(hsv, ch);
-    cv.threshold(ch.get(1), sm, 60, 255, cv.THRESH_BINARY_INV);          // peu saturé
-    if (vmin < 0) {
-      vmin = cv.threshold(ch.get(2), vm, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-      if (vmin >= 140) return null;                                     // déjà essayé
-      vmin = Math.max(90, vmin);
-    }
-    cv.threshold(ch.get(2), vm, vmin - 1, 255, cv.THRESH_BINARY);        // clair
-    cv.bitwise_and(sm, vm, mask);
-    cv.morphologyEx(mask, mask, cv.MORPH_CLOSE, k1);
-    cv.morphologyEx(mask, mask, cv.MORPH_OPEN, k2);
-    cv.findContours(mask, cs, hier, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-    let best = -1, ba = 0;
-    for (let i = 0; i < cs.size(); i++) { const a = cv.contourArea(cs.get(i)); if (a > ba) { ba = a; best = i; } }
-    if (best >= 0 && ba > 0.12 * W * H) {
-      const hull = new cv.Mat(); cv.convexHull(cs.get(best), hull, false, true);
-      const per = cv.arcLength(hull, true);
-      for (const eps of [0.02, 0.03, 0.04, 0.06]) {
-        const ap = new cv.Mat(); cv.approxPolyDP(hull, ap, eps * per, true);
-        if (ap.rows === 4) {
-          const pts = []; for (let i = 0; i < 4; i++) pts.push({ x: ap.data32S[i * 2], y: ap.data32S[i * 2 + 1] });
-          quad = orderQuad(pts); ap.delete(); break;
-        }
-        ap.delete();
-      }
-      if (!quad) quad = orderQuad(cv.RotatedRect.points(cv.minAreaRect(hull)));
-      hull.delete();
-    }
-  } finally {
-    [rgb, hsv, ch, sm, vm, mask, k1, k2, cs, hier].forEach(m => m.delete());
-  }
-  return quad;
-}
+function findPage(rgba, prev) { return PageDetector.detect(rgba, prev); }   // détecteur v2 (detect.js)
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 function touchesBorder(q, W, H, m = 2) {
   return q.filter(p => p.x < m || p.y < m || p.x > W - 1 - m || p.y > H - 1 - m).length >= 2;
@@ -215,13 +171,15 @@ function enhance(src, m) {           // src RGBA -> nouveau Mat RGBA
     const g = new cv.Mat(), gb = new cv.Mat(), nrm = new cv.Mat();
     cv.cvtColor(rgb, g, cv.COLOR_RGB2GRAY); cv.cvtColor(bg, gb, cv.COLOR_RGB2GRAY);
     cv.divide(g, gb, nrm, 255);
-    cv.adaptiveThreshold(nrm, nrm, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, Math.round(31 * k) | 1, 12);
+    cv.adaptiveThreshold(nrm, nrm, 255, cv.ADAPTIVE_THRESH_GAUSSIAN_C, cv.THRESH_BINARY, Math.round(31 * k) | 1, 18);
     cv.cvtColor(nrm, out, cv.COLOR_GRAY2RGBA);
     [g, gb, nrm].forEach(x => x.delete());
   } else {
     const d = new cv.Mat(), bl = new cv.Mat();
     cv.divide(rgb, bg, d, 255);                       // fond -> blanc, ombres et teinte effacées
-    d.convertTo(d, -1, 1.25, -60);                    // encres plus franches
+    // niveaux : tout ce qui est au-dessus de 215 devient blanc (efface le texte du verso vu en transparence),
+    // et les encres sont assombries
+    d.convertTo(d, -1, 255 / 180, -35 * 255 / 180);
     cv.GaussianBlur(d, bl, new cv.Size(0, 0), 1.5 * k);
     cv.addWeighted(d, 1.6, bl, -0.6, 0, d);           // netteté
     cv.cvtColor(d, out, cv.COLOR_RGB2RGBA);
@@ -232,22 +190,34 @@ function enhance(src, m) {           // src RGBA -> nouveau Mat RGBA
 }
 
 /* ---------- Ajout d'une page (caméra ou photo importée) ---------- */
-async function addPage(fullCanvas, quad) {      // quad en coordonnées de fullCanvas, ou null
-  const src = cv.imread(fullCanvas);
-  let raw;
-  if (quad) {
-    const pw = Math.max(dist(quad[0], quad[1]), dist(quad[3], quad[2])), ph = Math.max(dist(quad[0], quad[3]), dist(quad[1], quad[2]));
-    const outW = Math.round(Math.min(2480, Math.max(1240, Math.min(pw, ph))));
-    const [W, H] = outSize(quad, outW);
-    const wp = warp(src, quad, W, H);
-    const m = Math.round(0.008 * Math.min(W, H));    // on rogne le liseré de fond
-    raw = wp.roi(new cv.Rect(m, m, W - 2 * m, H - 2 * m)).clone(); wp.delete();
-  } else raw = src.clone();
-  src.delete();
+function warpPage(src, quad) {                // photo entière (Mat RGBA) + coins -> page redressée
+  if (!quad) return src.clone();
+  const pw = Math.max(dist(quad[0], quad[1]), dist(quad[3], quad[2])), ph = Math.max(dist(quad[0], quad[3]), dist(quad[1], quad[2]));
+  const outW = Math.round(Math.min(2480, Math.max(1240, Math.min(pw, ph))));
+  const [W, H] = outSize(quad, outW);
+  const wp = warp(src, quad, W, H);
+  const m = Math.round(0.006 * Math.min(W, H));    // on rogne le liseré de fond
+  const raw = wp.roi(new cv.Rect(m, m, W - 2 * m, H - 2 * m)).clone(); wp.delete();
+  return raw;
+}
+async function buildPage(p, src) {             // (re)calcule la page à partir de la photo et des coins
+  const ownSrc = !src;
+  if (ownSrc) src = await blobToMat(p.photo);
+  const raw = warpPage(src, p.quad);
+  if (ownSrc) src.delete();
   const out = enhance(raw, mode);
-  const p = { raw: await matToBlob(raw, 0.92), out: await matToBlob(out, 0.88), rot: 0, w: out.cols, h: out.rows };
+  p.raw = await matToBlob(raw, 0.92); p.out = await matToBlob(out, 0.88);
+  p.w = out.cols; p.h = out.rows;
   raw.delete(); out.delete();
+  if (p.url) URL.revokeObjectURL(p.url);
   p.url = URL.createObjectURL(p.out);
+}
+async function addPage(fullCanvas, quad) {      // quad en coordonnées de fullCanvas, ou null
+  const p = { rot: 0, quad: quad ? quad.map(q => ({ x: q.x, y: q.y })) : null,
+              photo: await toBlob(fullCanvas, 0.9), pw: fullCanvas.width, ph: fullCanvas.height };
+  const src = cv.imread(fullCanvas);
+  await buildPage(p, src);
+  src.delete();
   pages.push(p);
   updateCount();
   return p;
@@ -263,7 +233,7 @@ const video = $('#video'), overlay = $('#overlay'), octx = overlay.getContext('2
 const work = document.createElement('canvas'), wctx = work.getContext('2d', { willReadFrequently: true });
 const full = document.createElement('canvas'), fctx = full.getContext('2d');
 let stream = null, running = false, auto = true, busy = false, wake = null;
-let prevGray = null, prevQuad = null, anchor = null, dupAnchor = false, badRun = 0, steadySince = 0, lastQuad = null, lastTick = 0, fps = 0;
+let prevGray = null, prevQuad = null, anchor = null, dupAnchor = null, badRun = 0, steadySince = 0, lastQuad = null, lastTick = 0, fps = 0;
 const captured = [];        // {sig, feat} des pages prises (pour éviter les doublons)
 
 async function startCamera() {
@@ -319,7 +289,7 @@ async function tick(now) {
   let motion = 0;
   if (prevGray) { const d = new cv.Mat(); cv.absdiff(gray, prevGray, d); motion = cv.mean(d)[0]; d.delete(); prevGray.delete(); }
   prevGray = gray;
-  const q = findPage(rgba);
+  const q = findPage(rgba, prevQuad && !touchesBorder(prevQuad, w, h) ? prevQuad : null);
   $('#info').textContent = `${vw}×${vh} · ${fps.toFixed(0)} img/s`;
   let color = '#ffffff', ready = false, bad = null;
   if (!q || touchesBorder(q, w, h)) {
@@ -327,11 +297,12 @@ async function tick(now) {
   } else {
     const ms = measure(rgba, q);
     const drift = anchor ? Math.max(...q.map((p, i) => dist(p, anchor[i]))) / Math.hypot(w, h) : 0;
-    const dup = dupAnchor || captured.some(c => sim(c.sig, ms.sig) > SAME_PAGE);
+    if (dupAnchor && sim(dupAnchor, ms.sig) < SAME_PAGE) dupAnchor = null;   // la page a changé
+    const dup = !!dupAnchor;      // la page qu'on vient de prendre (ou reconnue en double) est toujours là
     if (window.__trace) window.__trace.push([Math.round(now), +motion.toFixed(2), +drift.toFixed(4), +ms.skin.toFixed(3)]);
     if (ms.skin > SKIN_MAX) bad = ['Retire ta main', 'warn', '#ffcf4a'];
     else if (motion > MOTION_MAX || drift > DRIFT_MAX) bad = ['Ne bouge plus…', 'warn', '#ffcf4a'];
-    else if (dup) { anchor = null; steadySince = 0; badRun = 0; dupAnchor = dupAnchor || false; setStatus('✓ Page déjà prise — tourne la page', 'ok'); color = '#3ddc84'; }
+    else if (dup) { anchor = null; steadySince = 0; badRun = 0; setStatus('✓ Page déjà prise — tourne la page', 'ok'); color = '#3ddc84'; }
     else {
       badRun = 0; color = '#3ddc84';
       if (!anchor) { anchor = q; steadySince = now; }
@@ -339,14 +310,14 @@ async function tick(now) {
       ready = auto && now - steadySince >= HOLD_MS;
       if (ready) {
         const feat = features(rgba, q);
-        if (captured.some(c => samePage(feat, c.feat))) { feat.des.delete(); dupAnchor = true; }
+        if (captured.some(c => samePage(feat, c.feat))) { feat.des.delete(); dupAnchor = ms.sig; }
         else { lastQuad = q; await capture(q, sc, ms.sig, feat); anchor = null; }
       }
     }
   }
   if (bad) {
     // un raté isolé (reflet, contour qui saute) ne remet pas le compteur à zéro
-    if (++badRun >= 3) { anchor = null; dupAnchor = false; steadySince = 0; setStatus(bad[0], bad[1]); color = bad[2]; }
+    if (++badRun >= 3) { anchor = null; dupAnchor = null; steadySince = 0; setStatus(bad[0], bad[1]); color = bad[2]; }
     else if (anchor) color = '#3ddc84';
   }
   prevQuad = q; lastQuad = q;
@@ -364,7 +335,7 @@ async function capture(q, sc, sig, feat) {
     $('#flash').classList.add('go'); requestAnimationFrame(() => requestAnimationFrame(() => $('#flash').classList.remove('go')));
     beep();
     const p = await addPage(full, fq);
-    if (sig) { p.capt = { sig, feat }; captured.push(p.capt); } else if (feat) feat.des.delete();
+    if (sig) { p.capt = { sig, feat }; captured.push(p.capt); dupAnchor = sig; } else if (feat) feat.des.delete();
     setStatus(`✓ Page ${pages.length} prise — tourne la page`, 'ok');
     steadySince = 0;
   } catch (e) {
@@ -437,12 +408,13 @@ function renderReview() {
   if (!pages.length) { g.innerHTML = '<p class="empty">Aucune page pour l\'instant.</p>'; return; }
   pages.forEach((p, i) => {
     const c = document.createElement('div'); c.className = 'card';
-    c.innerHTML = `<div class="pic"><img alt=""><span class="n"></span></div>
+    c.innerHTML = `<div class="pic"><img alt=""><span class="n"></span><span class="ed">Coins</span></div>
       <div class="acts"><button aria-label="Avant">◀</button><button aria-label="Tourner">↻</button><button aria-label="Après">▶</button><button aria-label="Supprimer">🗑</button></div>`;
     const img = c.querySelector('img');
     img.src = p.url; img.className = 'r' + p.rot; img.style.transform = `rotate(${p.rot}deg)`;
     c.querySelector('.n').textContent = i + 1;
     if (p.busy) c.querySelector('.pic').insertAdjacentHTML('beforeend', '<div class="busy">…</div>');
+    c.querySelector('.pic').onclick = () => { if (!p.busy) openEditor(p); };
     const [prev, rot, next, del] = c.querySelectorAll('.acts button');
     prev.disabled = i === 0; next.disabled = i === pages.length - 1;
     prev.onclick = () => { [pages[i - 1], pages[i]] = [pages[i], pages[i - 1]]; renderReview(); };
@@ -470,6 +442,115 @@ document.querySelectorAll('#modes button').forEach(b => b.onclick = async () => 
   }
   updateCount();
 });
+
+/* ---------- Réglage des coins ---------- */
+let edit = null;     // {p, q (coins en px photo), img, k, ox, oy, drag}
+const edCanvas = $('#edCanvas'), edCtx = edCanvas.getContext('2d'), loupe = $('#loupe'), lctx = loupe.getContext('2d');
+async function openEditor(p) {
+  const img = new Image(); img.src = URL.createObjectURL(p.photo); await img.decode();
+  const q = p.quad ? p.quad.map(c => ({ ...c })) : defaultQuad(p);
+  edit = { p, q, img, drag: -1 };
+  show('editor'); layoutEditor();
+}
+function defaultQuad(p, m = 0) {
+  const W = p.pw, H = p.ph, dx = W * m, dy = H * m;
+  return [{ x: dx, y: dy }, { x: W - dx, y: dy }, { x: W - dx, y: H - dy }, { x: dx, y: H - dy }];
+}
+function layoutEditor() {
+  if (!edit) return;
+  const r = edCanvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  edCanvas.width = Math.round(r.width * dpr); edCanvas.height = Math.round(r.height * dpr);
+  const pad = 28 * dpr, W = edit.p.pw, H = edit.p.ph;
+  edit.k = Math.min((edCanvas.width - 2 * pad) / W, (edCanvas.height - 2 * pad) / H);
+  edit.ox = (edCanvas.width - W * edit.k) / 2; edit.oy = (edCanvas.height - H * edit.k) / 2;
+  drawEditor();
+}
+const toScreen = c => ({ x: edit.ox + c.x * edit.k, y: edit.oy + c.y * edit.k });
+function drawEditor() {
+  const g = edCtx, e = edit, dpr = devicePixelRatio || 1;
+  g.clearRect(0, 0, edCanvas.width, edCanvas.height);
+  g.drawImage(e.img, e.ox, e.oy, e.p.pw * e.k, e.p.ph * e.k);
+  const s = e.q.map(toScreen);
+  // assombrit l'extérieur de la feuille
+  g.save(); g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath();
+  g.rect(0, 0, edCanvas.width, edCanvas.height);
+  g.moveTo(s[0].x, s[0].y); for (let i = 3; i >= 0; i--) g.lineTo(s[i].x, s[i].y); g.closePath();
+  g.fill('evenodd'); g.restore();
+  g.lineWidth = 2.5 * dpr; g.strokeStyle = '#3ddc84';
+  g.beginPath(); s.forEach((c, i) => i ? g.lineTo(c.x, c.y) : g.moveTo(c.x, c.y)); g.closePath(); g.stroke();
+  s.forEach((c, i) => {
+    g.beginPath(); g.arc(c.x, c.y, (i === e.drag ? 15 : 12) * dpr, 0, 7);
+    g.fillStyle = i === e.drag ? 'rgba(61,220,132,.35)' : 'rgba(0,0,0,.35)'; g.fill();
+    g.lineWidth = 3 * dpr; g.strokeStyle = '#3ddc84'; g.stroke();
+  });
+}
+function drawLoupe(c, sx, sy) {
+  const dpr = devicePixelRatio || 1, S = loupe.width, z = 3;
+  const src = 46 / edit.k / z * dpr * 1.0;          // zone de la photo montrée
+  lctx.clearRect(0, 0, S, S);
+  lctx.save(); lctx.beginPath(); lctx.arc(S / 2, S / 2, S / 2 - 2, 0, 7); lctx.clip();
+  const half = S / 2 / (edit.k * z);
+  lctx.drawImage(edit.img, c.x - half, c.y - half, 2 * half, 2 * half, 0, 0, S, S);
+  lctx.strokeStyle = '#3ddc84'; lctx.lineWidth = 2;
+  lctx.beginPath(); lctx.moveTo(S / 2 - 12, S / 2); lctx.lineTo(S / 2 + 12, S / 2); lctx.moveTo(S / 2, S / 2 - 12); lctx.lineTo(S / 2, S / 2 + 12); lctx.stroke();
+  lctx.restore();
+  lctx.beginPath(); lctx.arc(S / 2, S / 2, S / 2 - 2, 0, 7); lctx.lineWidth = 3; lctx.strokeStyle = '#fff'; lctx.stroke();
+  // la loupe se place au-dessus du doigt, sans sortir de l'écran
+  const r = edCanvas.getBoundingClientRect();
+  const L = loupe.getBoundingClientRect().width || 120;
+  let lx = sx / dpr - L / 2, ly = sy / dpr - L - 60;
+  if (ly < 10) ly = sy / dpr + 60;
+  lx = Math.max(8, Math.min(r.width - L - 8, lx));
+  loupe.style.transform = `translate(${lx}px, ${ly}px)`; loupe.style.display = 'block';
+}
+function edPoint(ev) {
+  const r = edCanvas.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  return { x: (ev.clientX - r.left) * dpr, y: (ev.clientY - r.top) * dpr };
+}
+edCanvas.addEventListener('pointerdown', ev => {
+  if (!edit) return;
+  const m = edPoint(ev), dpr = devicePixelRatio || 1;
+  let best = -1, bd = 60 * dpr;
+  edit.q.map(toScreen).forEach((c, i) => { const d = Math.hypot(c.x - m.x, c.y - m.y); if (d < bd) { bd = d; best = i; } });
+  if (best < 0) return;
+  edit.drag = best; edit.grab = { dx: m.x - toScreen(edit.q[best]).x, dy: m.y - toScreen(edit.q[best]).y };
+  edCanvas.setPointerCapture(ev.pointerId); ev.preventDefault();
+  drawEditor(); drawLoupe(edit.q[best], m.x - edit.grab.dx, m.y - edit.grab.dy);
+});
+edCanvas.addEventListener('pointermove', ev => {
+  if (!edit || edit.drag < 0) return;
+  const m = edPoint(ev), sx = m.x - edit.grab.dx, sy = m.y - edit.grab.dy;
+  const c = { x: Math.max(0, Math.min(edit.p.pw, (sx - edit.ox) / edit.k)), y: Math.max(0, Math.min(edit.p.ph, (sy - edit.oy) / edit.k)) };
+  edit.q[edit.drag] = c;
+  drawEditor(); drawLoupe(c, toScreen(c).x, toScreen(c).y);
+  ev.preventDefault();
+});
+const endDrag = () => { if (!edit) return; edit.drag = -1; loupe.style.display = 'none'; drawEditor(); };
+edCanvas.addEventListener('pointerup', endDrag);
+edCanvas.addEventListener('pointercancel', endDrag);
+addEventListener('resize', layoutEditor);
+$('#edFull').onclick = () => { edit.q = defaultQuad(edit.p); drawEditor(); };
+$('#edAuto').onclick = async () => {
+  // relance la détection automatique sur la photo
+  const c = document.createElement('canvas'), sc = AN / Math.min(edit.p.pw, edit.p.ph);
+  c.width = Math.round(edit.p.pw * sc); c.height = Math.round(edit.p.ph * sc);
+  c.getContext('2d').drawImage(edit.img, 0, 0, c.width, c.height);
+  const m = cv.imread(c), q = findPage(m); m.delete();
+  if (q) { edit.q = q.map(p => ({ x: p.x / sc, y: p.y / sc })); drawEditor(); }
+  else { $('#edAuto').textContent = 'Rien trouvé'; setTimeout(() => $('#edAuto').textContent = 'Auto', 1500); }
+};
+$('#edCancel').onclick = () => { URL.revokeObjectURL(edit.img.src); edit = null; show('review'); };
+$('#edOk').onclick = async () => {
+  const e = edit; $('#edOk').disabled = true; $('#edOk').textContent = '…';
+  try {
+    e.p.quad = PageDetector.orderQuad(e.q);
+    await buildPage(e.p);
+  } finally {
+    $('#edOk').disabled = false; $('#edOk').textContent = 'Valider';
+    URL.revokeObjectURL(e.img.src); edit = null;
+    updateCount(); renderReview(); show('review');
+  }
+};
 
 /* ---------- PDF ---------- */
 async function pageJpeg(p) {
@@ -514,5 +595,5 @@ $('#makePdf').onclick = async () => {
   } finally { btn.disabled = false; }
 };
 
-window.__scanner = { findPage, touchesBorder, measure, get cv() { return cv; }, pages, get mode() { return mode; } };   // pour les tests
+window.__scanner = { openEditor: p => openEditor(p), findPage, touchesBorder, measure, get cv() { return cv; }, pages, get mode() { return mode; } };   // pour les tests
 }
